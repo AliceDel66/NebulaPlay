@@ -1,6 +1,7 @@
 # Dependencies and build output
 node_modules/
 dist/
+dist-server/
 .pnpm-store/
 
 # Local environment
@@ -15,3 +16,6 @@ dist/
 # Local agent and analysis state
 .gstack/
 .codegraph/
+
+# Figma Make local config
+.figma/
