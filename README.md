@@ -101,7 +101,8 @@ NebulaPlay 把目录浏览、搜索、详情、选集和播放 UI 与数据来�
 - 兼容 CMS API 的自定义 HTML 详情地址已有配置入口，但会受到开发代理活动 HTML 拦截，尚未形成可用的端到端路径。
 - 页面导航使用组件状态，没有可分享的详情/播放 URL，也不支持刷新后恢复路由。
 - `dist/` 仍是纯静态前端；自托管时必须同时部署 `dist-server/`，并由反向代理分流 `/__tvbox`。
-- 当前没有 CI、正式发布流程、内容审核后台或权利投诉处理系统。
+- CI 目前只覆盖 typecheck / 测试 / 构建；没有正式发布流程、内容审核后台或权利投诉处理系统。
+- `pnpm format` 尚未在全仓跑过：`oxfmt` 升级到 0.63 后风格与现有代码不一致，一次性格式化会产生跨 48 个文件的巨型 diff，需单独作为一次提交决策。因此 CI 不校验格式。
 
 ## 快速开始
 
@@ -125,18 +126,22 @@ pnpm dev
 ### 验证代码
 
 ```bash
+pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+这三条与 GitHub Actions（`.github/workflows/ci.yml`）在 push 与 Pull Request 上跑的完全一致。
 
 常用命令：
 
 | 命令 | 作用 |
 | --- | --- |
 | `pnpm dev` | 启动本地开发服务器，默认 `127.0.0.1:8443` |
+| `pnpm typecheck` | 对前端与共享代码运行 `tsc --noEmit` |
 | `pnpm test` | 单次运行 Vitest |
 | `pnpm test:watch` | 监听模式运行测试 |
-| `pnpm build` | 构建静态前端到 `dist/`，并编译代理进程到 `dist-server/` |
+| `pnpm build` | 先 `typecheck`，再构建静态前端到 `dist/`，并编译代理进程到 `dist-server/` |
 | `pnpm start:proxy` | 启动已编译的生产代理，默认仅监听 `127.0.0.1:8787` |
 | `pnpm preview` | 预览 `dist/`；不注册开发代理 |
 | `pnpm format` | 使用 oxfmt 格式化项目 |
@@ -213,7 +218,7 @@ flowchart LR
 一条 TVBox/CMS 请求的实际路径：
 
 1. `App.tsx` 合并内置线路与浏览器中保存的自定义配置。
-2. `sourceHealth.ts` 延迟探活并过滤已确认失活的默认线路。
+2. `sourceHealth.ts` 延迟探活并过滤已确认失活的默认线路：结论有 6 小时 TTL，单轮最多探 16 条并按游标轮转，本轮没探到的线路沿用既有结论。
 3. `useCatalog.ts` 等当前片源首屏数据完整返回；最多 7 天的目录缓存只在本次刷新失败时兜底。
 4. `tvbox.ts` 解析配置或直连 CMS，选择可用站点并映射为 `Title`。
 5. Browse/Search 把筛选、分页或关键词映射为 CMS 查询参数。
@@ -225,7 +230,7 @@ flowchart LR
 
 播放器支持：
 
-- HLS.js 与 Safari 原生 HLS；
+- Video.js 8 + VHS 与 Safari 原生 HLS；
 - Master Playlist 多码率自动/手动切换；
 - 切换播放线路或清晰度时保留当前时间与播放状态；
 - 同一影片切集时保持 Player 页面，下一集线路就绪后原位替换，不返回整页 Loading；
@@ -250,6 +255,14 @@ flowchart LR
 
 续播规则：小于 5 秒、进度达到 95%，或距离片尾不超过 10 秒的记录不会触发续播；旧版只有百分比的历史记录仍可兼容。
 
+播放器代码不进首屏包。`src/VideoPlayer.tsx` 通过 `React.lazy` 拆成独立 chunk（约 216 kB gzip JS + 12 kB gzip CSS），只在进入播放页时加载；`views/Player.tsx` 一挂载就触发这次动态 `import()`，与详情、播放地址的请求并行，不排在它们后面。
+
+画质增强用 Anime4K 的 DoG 清晰化管线，实现内联在 `src/anime4kDoG.ts`，不再依赖 `anime4k-webgpu` 包。原包发布的是 3.45 MB UMD 产物（约 955 kB gzip），体积几乎全部来自 GAN 超分的权重常量，而播放页只用 DoG 一条管线——真正需要的是 4 段合计约 5.7 kB 的 WGSL 和它们之间的绑定关系。内联后这部分并进播放器 chunk，只增加约 1.6 kB gzip。
+
+`src/anime4kDoG.ts` 里的 4 段 WGSL 逐字照搬上游（MIT），**未做任何修改**——目标是体积不是画质。改动它们等于改画面。WebGPU 的全局类型原本靠 `anime4k-webgpu` 的 `.d.ts` 间接带入，现由 `tsconfig.json` 的 `compilerOptions.types` 显式声明。
+
+`src/videoPlayer.css` 里的覆盖规则必须留在播放器 chunk 内、排在 `video-js.css` 之后：两边存在同特异性（`0,2,0`）的规则（例如 `.nebula-videojs-host .vjs-control-bar` 与 `.vjs-has-started .vjs-control-bar`），只能靠源码顺序决胜。挪回 `src/index.css` 会让首屏样式表先加载、播放器样式表后加载，平局反转，Video.js 的默认控制条会盖在自绘控制层上。
+
 ## 本地数据与隐私
 
 NebulaPlay 当前没有账号和服务端数据库。以下信息保存在当前浏览器的 `localStorage`：
@@ -263,6 +276,7 @@ NebulaPlay 当前没有账号和服务端数据库。以下信息保存在当前
 | `nebulaplay:playback-preferences:v1` | 自动下一集、片头/片尾跳过开关与秒数 |
 | `nebulaplay:catalog-cache:v1:<sourceId>` | 最多 300 条目录缓存，最长 7 天 |
 | `nebulaplay:dead-sources:v1` / `live-sources:v1` | 内置线路探活结果 |
+| `nebulaplay:source-health-run:v1` | 上一轮探活的时间与游标，用于 TTL 与分批轮转 |
 | `nebulaplay:tvbox-site:v1` | 线路最近一次成功的 CMS 站点 |
 
 清除浏览器站点数据会同时删除这些记录。隐私模式、存储被禁用或配额耗尽时，应用会降级运行，但配置与进度可能无法保存。
@@ -287,6 +301,15 @@ HOST=0.0.0.0 TVBOX_PROXY_ALLOWED_HOSTS=192.168.1.20 pnpm dev
 ```
 
 `TVBOX_PROXY_ALLOWED_HOSTS` 是**进入代理的 HTTP Host 允许列表**，不是外部片源域名白名单。不要把 Vite 开发服务器或 Node 的 `8787` 端口直接暴露到公网。
+
+并发预算分两档，避免目录/探活这类短请求把播放需要的槽位吃光（媒体分片会占住槽位直到整段传完）：
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `TVBOX_PROXY_MAX_CONCURRENT` | `64` | 代理在途请求总上限，播放与文档共用 |
+| `TVBOX_PROXY_MAX_DOCUMENT_CONCURRENT` | `24` | 目录、详情、探活等**文档**请求的上限，恒不超过总上限 |
+
+两者只接受正整数，填错时回落到默认值。超限返回 `429 TOO_MANY_REQUESTS` 并带 `retry-after: 1`。
 
 仓库的 `deploy/` 提供 Nginx、systemd、UFW、Node 安装与版本化发布文件，面向单人自托管。公网入口只开放 Nginx 的 `80/443`，`/__tvbox` 反代到 loopback Node 服务。生产部署仍需按使用范围选择：
 
@@ -313,7 +336,11 @@ HOST=0.0.0.0 TVBOX_PROXY_ALLOWED_HOSTS=192.168.1.20 pnpm dev
 │   ├── history.ts               # 本地观看历史
 │   ├── playbackProgress.ts      # 续播判定
 │   ├── playlist.ts              # 本地片单
-│   ├── ui.tsx                   # 播放器与通用 UI
+│   ├── ui.tsx                   # 通用 UI(卡片、图标、徽章)
+│   ├── VideoPlayer.tsx          # Video.js 播放器与自绘控制层(懒加载 chunk)
+│   ├── videoPlayer.css          # video-js.css 的覆盖规则,须与其同 chunk
+│   ├── anime4kEnhancer.ts       # WebGPU 增强的渲染循环与降级策略
+│   ├── anime4kDoG.ts            # 内联的 Anime4K DoG 管线(WGSL 照搬上游,勿改)
 │   ├── views/                   # Home / Browse / Search / Detail / Player
 │   └── server/
 │       ├── tvboxProxy.ts        # 开发/生产共用的受限代理
@@ -330,6 +357,7 @@ HOST=0.0.0.0 TVBOX_PROXY_ALLOWED_HOSTS=192.168.1.20 pnpm dev
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm typecheck
 pnpm test
 pnpm build
 ```
@@ -366,6 +394,8 @@ MIT License **不覆盖**：
 - 第三方片源端点、订阅配置、服务名称与商标；
 - 依赖包中由各自许可证管理的代码；
 - 未经权利人授权提交到仓库的材料。
+
+仓库内含一处内联的第三方代码：`src/anime4kDoG.ts` 中的 4 段 WGSL 逐字取自 [Anime4K-WebGPU](https://github.com/Anime4KWebBoost/Anime4K-WebGPU)（MIT），算法源自 [Anime4K](https://github.com/bloc97/Anime4K)（MIT）。二者均为 MIT，与本仓库许可证兼容；文件头保留了出处与许可声明，修改或再分发时请一并保留。
 
 贡献代码即表示你有权提交该内容，并同意其按本项目 MIT License 分发。若你需要“禁止商业使用”，该限制不属于标准开源许可；请在发布前重新选择并由专业人士审阅许可证。
 
